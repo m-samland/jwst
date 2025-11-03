@@ -32,6 +32,44 @@ __all__ = [
 ]
 
 
+def _save_debug_snapshot(payload, outdir=None, prefix="rfc1d_snapshot"):
+    """
+    Save a compressed NPZ snapshot with arrays and scalars for post-mortem debugging.
+
+    Parameters
+    ----------
+    payload : dict
+        Mapping of names -> numpy arrays or scalars convertible to arrays.
+    outdir : str or None
+        Directory to write into. If None, uses current working directory.
+    prefix : str
+        Filename prefix.
+    """
+    try:
+        import os
+        import time
+
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        outdir = outdir or os.getcwd()
+        os.makedirs(outdir, exist_ok=True)
+        fname = f"{prefix}_{ts}.npz"
+        fpath = os.path.join(outdir, fname)
+
+        # Convert non-arrays to arrays where needed
+        np_payload = {}
+        for k, v in payload.items():
+            try:
+                np_payload[k] = np.asarray(v)
+            except Exception:
+                # Store repr as a zero-dim array of dtype object if not convertible
+                np_payload[k] = np.asarray(repr(v), dtype=object)
+
+        np.savez_compressed(fpath, **np_payload)
+        log.error("Residual fringe 1D debug snapshot written to: %s", fpath)
+    except (OSError, ValueError) as e:
+        log.error("Failed to write debug snapshot: %s", e)
+
+
 def slice_info(slice_map, channel):
     """
     Identify pixels by slice.
@@ -886,13 +924,32 @@ def fit_1d_background_complex_1d(flux, weights, wavenum, ffreq=None):
 
 
 def fit_1d_fringes_bayes_evidence_1d(
-    res_fringes, weights, wavenum, ffreq, dffreq, max_nfringes, pgram_res
+    res_fringes,
+    weights,
+    wavenum,
+    ffreq,
+    dffreq,
+    max_nfringes,
+    pgram_res,
+    *,
+    seed_init: bool = True,
+    debug=False,
+    debug_outdir=None,
+    caller_context=None,
 ):
     """
     Fit the residual fringe signal in 1D.
 
     Takes an input 1D array of residual fringes and fits them using
     the supplied mode in the BayesicFitting package.
+
+    Notes on initialization stability
+    ---------------------------------
+    To avoid amplitude–phase non-identifiability (singular Hessian) when
+    starting a new sine component, the amplitude and phase of the newly
+    added component are now initialized from weighted sin/cos projections
+    at the selected frequency. A small amplitude floor is applied to avoid
+    exactly-zero starts, and values are clipped to MAXAMP_1d for safety.
 
     Parameters
     ----------
@@ -910,6 +967,10 @@ def fit_1d_fringes_bayes_evidence_1d(
         The maximum number of fringes to check.
     pgram_res : float
         Resolution of the periodogram scan in cm-1.
+    seed_init : bool, optional (default: True)
+        If True, initialize the amplitude and phase of each newly added sine
+        component from weighted sin/cos projections at the selected frequency.
+        If False, use the BayesicFitting SineModel defaults (previous behavior).
 
     Returns
     -------
@@ -959,11 +1020,69 @@ def fit_1d_fringes_bayes_evidence_1d(
         peak = np.argmax(pgram)
         freqs = 1.0 / freq[peak]
 
+        # Simple diagnostic metrics
+        try:
+            p_med = np.median(pgram)
+            p_std = np.std(pgram)
+            peak_snr = (np.max(pgram) - p_med) / (p_std + 1e-12)
+        except (FloatingPointError, ValueError, ZeroDivisionError):
+            peak_snr = np.nan
+
+        # sin/cos projections to estimate amplitude and phase at selected frequency
+        # Used for seeding the new sine component when seed_init=True.
+        amp_est = np.nan
+        phase_est = np.nan
+        if seed_init:
+            try:
+                omega = 2 * np.pi * freqs
+                ww = (weights[np.where(weights > 1e-05)]).astype(float)
+                xx = wavenum_scan.astype(float)
+                yy = res_fringe_scan.astype(float)
+                sinx = np.sin(omega * xx)
+                cosx = np.cos(omega * xx)
+                # Weighted projections
+                a_proj = np.sum(ww * yy * sinx)
+                b_proj = np.sum(ww * yy * cosx)
+                # Scale by total weight to get an average-like amplitude estimate
+                amp_est = np.sqrt(a_proj * a_proj + b_proj * b_proj) / (np.sum(ww) + 1e-12)
+                phase_est = np.arctan2(b_proj, a_proj)
+            except (FloatingPointError, ValueError, ZeroDivisionError):
+                amp_est = np.nan
+                phase_est = np.nan
+
         # fix the most significant frequency in the fixed dict that is passed to fitter
         keep_ind = nfringes * 3
         keep_dict[keep_ind] = freqs
 
         mdl = multi_sine(nfringes + 1)
+
+        # Seed parameters for the new component (block size = 3 parameters per sine).
+        # Parameter order used by existing code: index 0,3,6,... correspond to frequency.
+        # We therefore seed amplitude at +1 and phase at +2 for the newly added sine.
+        seeded_params = None
+        if seed_init:
+            try:
+                params = mdl.parameters.copy()
+                base = keep_ind  # start index for this sine's parameter triplet
+                # Apply a small amplitude floor to avoid exactly-zero initial amplitude.
+                amp0 = float(amp_est)
+                if not np.isfinite(amp0):
+                    amp0 = 1e-6
+                # Clip to a conservative bound based on configured maximum allowed amplitude
+                # for 1D residual fringes (dimensionless fractional amplitude).
+                amp0 = float(np.clip(amp0, 1e-6, MAXAMP_1d))
+                ph0 = float(phase_est) if np.isfinite(phase_est) else 0.0
+
+                # Frequency is fixed via `keep`, but setting it in params as well
+                # keeps things consistent across copies/refits
+                params[base] = freqs
+                params[base + 1] = amp0
+                params[base + 2] = ph0
+                mdl.parameters = params
+                seeded_params = (base, freqs, amp0, ph0)
+            except (AttributeError, IndexError, TypeError, ValueError):
+                # If anything goes wrong, proceed with library defaults.
+                seeded_params = None
 
         # fit the multi-sine model and get evidence
         fitter = LevenbergMarquardtFitter(wavenum, mdl, verbose=0, keep=keep_dict)
@@ -984,8 +1103,53 @@ def fit_1d_fringes_bayes_evidence_1d(
                 evidence2 = fitter.getEvidence(limits=[-2, 1000], noiseLimits=[0.001, 1])
             except ValueError:
                 evidence2 = -1e9
-        except RuntimeError:
-            evidence2 = -1e9
+        except (np.linalg.LinAlgError, RuntimeError, ValueError) as exc:
+            # On failure, optionally dump a debug snapshot, then re-raise to preserve behavior
+            if debug:
+                payload = {
+                    "where": "fit_1d_fringes_bayes_evidence_1d",
+                    "exception": repr(exc),
+                    "nfringes": nfringes,
+                    "seed_init": int(bool(seed_init)),
+                    "keep_dict_keys": np.array(sorted(keep_dict.keys())),
+                    "keep_freqs": np.array(list(keep_dict.values()), dtype=float),
+                    "weighted_pix_num": (weights > 1e-05).sum(),
+                    "factor": factor,
+                    "ffreq_scaled": ffreq,
+                    "dffreq_scaled": dffreq,
+                    "ffreq_unscaled": ffreq * factor,
+                    "dffreq_unscaled": dffreq * factor,
+                    "res": res,
+                    "freq_grid_scaled": freq,
+                    "freq_grid_unscaled": freq * factor,
+                    "peak_index": peak,
+                    "peak_on_edge": int(peak == 0 or peak == (len(freq) - 1)),
+                    # selected frequency/period for clarity
+                    "selected_frequency_scaled": freq[peak],
+                    "selected_frequency_unscaled": freq[peak] * factor,
+                    "selected_period_scaled": freqs,  # 1 / selected_frequency_scaled
+                    "selected_period_unscaled": freqs * factor,
+                    # keep legacy field for backward compatibility (was misnamed period)
+                    "selected_freq_unscaled": freqs * factor,
+                    "ls_peak_snr": peak_snr,
+                    "amp_est": amp_est,
+                    "phase_est": phase_est,
+                    "seeded_params_index_freq_amp_phase": np.array(seeded_params)
+                    if seeded_params is not None
+                    else np.array([np.nan, np.nan, np.nan, np.nan]),
+                    "wavenum": wavenum,
+                    "weights": weights,
+                    "res_fringes_full": res_fringes,
+                    "wavenum_scan": wavenum_scan,
+                    "res_fringe_scan": res_fringe_scan,
+                    "res_fringe_scan_std": (
+                        np.std(res_fringe_scan) if res_fringe_scan.size else np.nan
+                    ),
+                    "periodogram": pgram,
+                    "caller_context": repr(caller_context),
+                }
+                _save_debug_snapshot(payload, outdir=debug_outdir)
+            raise
 
         bayes_factor = evidence2 - evidence1
         if bayes_factor > 1:  # strong evidence thresh (log(bayes factor)>1, Kass and Raftery 1995)
@@ -1009,7 +1173,17 @@ def fit_1d_fringes_bayes_evidence_1d(
     return res_fringe_fit, weighted_pix_num, nfringes, peak_freq, freq_min, freq_max
 
 
-def fit_residual_fringes_1d(flux, wavelength, channel=1, dichroic_only=False, max_amp=None):
+def fit_residual_fringes_1d(
+    flux,
+    wavelength,
+    channel=1,
+    dichroic_only=False,
+    max_amp=None,
+    *,
+    seed_init: bool = True,
+    debug=False,
+    debug_outdir=None,
+):
     """
     Fit residual fringes in 1D.
 
@@ -1052,7 +1226,7 @@ def fit_residual_fringes_1d(flux, wavelength, channel=1, dichroic_only=False, ma
 
     # find spectral features (env is spline fit of troughs and peaks)
     # smooth the data slightly first to avoid noisy broad lines being missed
-    env, l_x, l_y, _, _, _ = fit_envelope(np.arange(useflux.shape[0]), useflux)
+    env, _, _, _, _, _ = fit_envelope(np.arange(useflux.shape[0]), useflux)
     mod = np.abs(useflux / env) - 1
 
     # given signal in mod find location of lines > col_max_amp * 2
@@ -1099,9 +1273,10 @@ def fit_residual_fringes_1d(flux, wavelength, channel=1, dichroic_only=False, ma
 
     for m, proc_data in enumerate(proc_arr):
         for n, ffreq in enumerate(ffreq_vals):
-            bg_fit, bgindx = fit_1d_background_complex_1d(
+            _bg = fit_1d_background_complex_1d(
                 proc_data, weights_feat, wavenum, ffreq=ffreq
             )
+            bg_fit = _bg[0]
 
             # get the residual fringes as fraction of signal
             res_fringes = np.divide(
@@ -1111,7 +1286,7 @@ def fit_residual_fringes_1d(flux, wavelength, channel=1, dichroic_only=False, ma
             res_fringes *= np.where(weights > 1e-07, 1, 1e-08)
 
             # fit the residual fringes
-            res_fringe_fit, wpix_num, opt_nfringes, peak_freq, freq_min, freq_max = (
+            res_fringe_fit, *_ = (
                 fit_1d_fringes_bayes_evidence_1d(
                     res_fringes,
                     weights_feat,
@@ -1120,16 +1295,24 @@ def fit_residual_fringes_1d(flux, wavelength, channel=1, dichroic_only=False, ma
                     dffreq_vals[n],
                     max_nfringes_vals[n],
                     0.001,
+                    seed_init=seed_init,
+                    debug=debug,
+                    debug_outdir=debug_outdir,
+                    caller_context={
+                        "channel": channel,
+                        "dichroic_only": dichroic_only,
+                        "ffreq": ffreq,
+                        "dffreq": dffreq_vals[n],
+                        "seed_init": seed_init,
+                    },
                 )
             )
 
             # check for fit blowing up, reset rfc fit to 0, raise a flag
-            res_fringe_fit, res_fringe_fit_flag = check_res_fringes(res_fringe_fit, max_amp)
+            res_fringe_fit, _ = check_res_fringes(res_fringe_fit, max_amp)
 
             # correct for residual fringes
-            _, _, _, env, u_x, u_y = fit_envelope(
-                np.arange(res_fringe_fit.shape[0]), res_fringe_fit
-            )
+            _, _, _, _, _, _ = fit_envelope(np.arange(res_fringe_fit.shape[0]), res_fringe_fit)
             rfc_factors = 1 / (res_fringe_fit * (weights > 1e-05).astype(int) + 1)
             proc_data *= rfc_factors
 
